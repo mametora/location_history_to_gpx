@@ -12,14 +12,95 @@ from pathlib import Path
 import sys
 
 
-def parse_timestamp(timestamp_ms):
-    """Convert timestamp in milliseconds to datetime object."""
-    return datetime.fromtimestamp(int(timestamp_ms) / 1000, tz=timezone.utc)
+def parse_timestamp(timestamp_value):
+    """Convert timestamp to datetime object.
+
+    Supports both millisecond timestamps and ISO 8601 format strings.
+    """
+    if timestamp_value is None:
+        return None
+
+    # Try parsing as integer (milliseconds)
+    try:
+        return datetime.fromtimestamp(int(timestamp_value) / 1000, tz=timezone.utc)
+    except (ValueError, TypeError):
+        pass
+
+    # Try parsing as ISO 8601 string
+    try:
+        ts = str(timestamp_value)
+        # Handle format: 2024-01-01T12:00:00.000Z
+        if ts.endswith('Z'):
+            ts = ts[:-1] + '+00:00'
+        return datetime.fromisoformat(ts)
+    except (ValueError, TypeError):
+        pass
+
+    return None
 
 
 def e7_to_decimal(e7_value):
     """Convert E7 format (degrees * 10^7) to decimal degrees."""
     return float(e7_value) / 1e7
+
+
+def parse_geo_uri(geo_uri):
+    """Parse geo URI format (geo:lat,lon) to lat/lon tuple."""
+    if not geo_uri or not geo_uri.startswith('geo:'):
+        return None, None
+    try:
+        coords = geo_uri[4:].split(',')
+        return float(coords[0]), float(coords[1])
+    except (ValueError, IndexError):
+        return None, None
+
+
+def normalize_timeline_entry(entry):
+    """Convert new Timeline format entry to normalized location format."""
+    locations = []
+
+    timestamp = entry.get('startTime') or entry.get('endTime')
+    if not timestamp:
+        return locations
+
+    # Handle visit entries
+    if 'visit' in entry:
+        visit = entry['visit']
+        top_candidate = visit.get('topCandidate', {})
+        geo_uri = top_candidate.get('placeLocation')
+        lat, lon = parse_geo_uri(geo_uri)
+        if lat is not None and lon is not None:
+            locations.append({
+                'lat': lat,
+                'lon': lon,
+                'timestamp': timestamp,
+            })
+
+    # Handle activity entries (movement between locations)
+    if 'activity' in entry:
+        activity = entry['activity']
+
+        # Start point
+        start_geo = activity.get('start')
+        start_lat, start_lon = parse_geo_uri(start_geo)
+        if start_lat is not None and start_lon is not None:
+            locations.append({
+                'lat': start_lat,
+                'lon': start_lon,
+                'timestamp': entry.get('startTime'),
+            })
+
+        # End point
+        end_geo = activity.get('end')
+        end_lat, end_lon = parse_geo_uri(end_geo)
+        if end_lat is not None and end_lon is not None:
+            locations.append({
+                'lat': end_lat,
+                'lon': end_lon,
+                'timestamp': entry.get('endTime'),
+            })
+
+    return locations
 
 
 def create_gpx_header():
@@ -50,34 +131,42 @@ def create_gpx_footer():
 
 def create_trackpoint(location):
     """Create a GPX trackpoint from a location object."""
-    lat = e7_to_decimal(location.get('latitudeE7', 0))
-    lon = e7_to_decimal(location.get('longitudeE7', 0))
-    timestamp_ms = location.get('timestampMs') or location.get('timestamp')
-    
-    if timestamp_ms is None:
+    # Support both old format (latitudeE7/longitudeE7) and new format (lat/lon)
+    if 'lat' in location and 'lon' in location:
+        lat = location['lat']
+        lon = location['lon']
+    else:
+        lat = e7_to_decimal(location.get('latitudeE7', 0))
+        lon = e7_to_decimal(location.get('longitudeE7', 0))
+
+    timestamp_value = location.get('timestampMs') or location.get('timestamp')
+
+    if timestamp_value is None:
         return None
-    
-    dt = parse_timestamp(timestamp_ms)
+
+    dt = parse_timestamp(timestamp_value)
+    if dt is None:
+        return None
     time_str = dt.isoformat()
-    
+
     # Build trackpoint XML
     trkpt = f'      <trkpt lat="{lat}" lon="{lon}">\n'
-    
+
     # Add elevation if available
     if 'altitude' in location:
         trkpt += f'        <ele>{location["altitude"]}</ele>\n'
-    
+
     # Add timestamp
     trkpt += f'        <time>{time_str}</time>\n'
-    
+
     # Add accuracy as hdop if available (horizontal dilution of precision)
     if 'accuracy' in location:
         # Convert accuracy (meters) to approximate hdop value
         hdop = location['accuracy'] / 5  # Rough approximation
         trkpt += f'        <hdop>{hdop:.1f}</hdop>\n'
-    
+
     trkpt += '      </trkpt>\n'
-    
+
     return trkpt
 
 
@@ -118,15 +207,23 @@ def convert_json_to_gpx(input_file, output_file, start_date=None, end_date=None)
         return False
     
     # Get locations array (handle different JSON structures)
-    locations = data.get('locations', [])
-    if not locations and 'timeline' in data:
-        # Alternative structure
-        locations = data['timeline']
-    
+    locations = []
+
+    if isinstance(data, list):
+        # New Timeline format: top-level array with visit/activity entries
+        print("Detected new Timeline format")
+        for entry in data:
+            locations.extend(normalize_timeline_entry(entry))
+    elif isinstance(data, dict):
+        # Old format: object with 'locations' array
+        locations = data.get('locations', [])
+        if not locations and 'timeline' in data:
+            locations = data['timeline']
+
     if not locations:
         print("Error: No location data found in JSON file", file=sys.stderr)
         return False
-    
+
     print(f"Found {len(locations)} location records")
     
     # Filter by date range if specified
@@ -139,7 +236,12 @@ def convert_json_to_gpx(input_file, output_file, start_date=None, end_date=None)
         return False
     
     # Sort by timestamp (oldest first)
-    locations.sort(key=lambda x: int(x.get('timestampMs') or x.get('timestamp') or 0))
+    def get_sort_key(loc):
+        ts = loc.get('timestampMs') or loc.get('timestamp')
+        dt = parse_timestamp(ts)
+        return dt if dt else datetime.min.replace(tzinfo=timezone.utc)
+
+    locations.sort(key=get_sort_key)
     
     # Write GPX file
     print(f"Writing GPX file: {output_file}")
